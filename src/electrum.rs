@@ -1,29 +1,37 @@
 use crate::bitcoin::{
+    block::Header,
     consensus::{deserialize, encode::serialize_hex},
+    constants::genesis_block,
     hashes::hex::FromHex,
     hex::DisplayHex,
     BlockHash, Transaction, Txid,
 };
 use anyhow::{bail, Context, Result};
-use bindex::ScriptHash;
+use bindex::{IndexedChain, ScriptHash};
 use rayon::prelude::*;
 use serde_derive::Deserialize;
 use serde_json::{self, json, Value};
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::iter::FromIterator;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, RwLockReadGuard,
+};
 
 use crate::{
     config::{Config, ELECTRS_VERSION},
     daemon::{extract_bitcoind_error, Daemon},
+    mempool::Mempool,
     merkle::Proof,
     metrics::{self, Histogram, Metrics},
     signals::Signal,
     status::ScriptHashStatus,
-    tracker::Tracker,
+    subscriptions::{self, Hub, LimitError, Shared, Subscriptions},
+    tracker::{SyncResult, Tracker},
 };
 
 const PROTOCOL_VERSION: &str = "1.4";
@@ -34,9 +42,31 @@ const UNSUBSCRIBED_QUERY_MESSAGE: &str = "your wallet uses less efficient method
 /// Per-client Electrum protocol state
 #[derive(Default)]
 pub struct Client {
-    tip: Option<BlockHash>,
-    scripthashes: HashMap<ScriptHash, ScriptHashStatus>,
+    tip: Option<BlockHash>, // set by `blockchain.headers.subscribe`
+    subscriptions: Subscriptions<ScriptHashStatus>,
 }
+
+/// What changed in one sync pass, produced by [`Rpc::refresh_subscriptions`] and
+/// broadcast to every client (see [`Rpc::notifications`]).
+#[derive(Debug, Default)]
+pub struct Update {
+    /// Subscribed scripthashes whose status may have changed.
+    pub changed: HashSet<ScriptHash>,
+    /// Chain tip after the sync pass.
+    pub tip: Option<BlockHash>,
+}
+
+/// The index is being written by the initial sync: retry later.
+#[derive(Debug)]
+struct IndexBusy;
+
+impl fmt::Display for IndexBusy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "index is busy")
+    }
+}
+
+impl std::error::Error for IndexBusy {}
 
 #[derive(Deserialize)]
 struct Request {
@@ -130,6 +160,7 @@ enum RpcError {
     BadRequest(anyhow::Error),
     DaemonError(jsonrpc::error::RpcError),
     UnavailableIndex,
+    Limit(LimitError),
 }
 
 impl RpcError {
@@ -153,22 +184,83 @@ impl RpcError {
                 // Internal JSON-RPC error (https://www.jsonrpc.org/specification#error_object)
                 json!({"code": -32603, "message": "unavailable index"})
             }
+            // Same codes as ElectrumX (EXCESSIVE_RESOURCE_USAGE and SERVER_BUSY)
+            RpcError::Limit(err @ LimitError::PerClient { .. }) => {
+                json!({"code": -101, "message": err.to_string()})
+            }
+            RpcError::Limit(err @ LimitError::Global { .. }) => {
+                json!({"code": -102, "message": err.to_string()})
+            }
         }
     }
 }
 
-/// Electrum RPC handler
+/// Electrum RPC handler, shared by all connections.
+///
+/// # Locking
+///
+/// Lock order is `index` -> `mempool` -> scripthash status entry -> subscription hub,
+/// never reversed (see [`crate::subscriptions`]). Request handlers only take read
+/// locks on the index and mempool, and never hold a status entry or the hub lock
+/// while calling bitcoind.
 pub struct Rpc {
     tracker: Tracker,
+    hub: Hub<ScriptHashStatus>,
+    /// Incremented by every [`Rpc::refresh_subscriptions`] (see [`Rpc::subscribe_new`]).
+    refresh_epoch: AtomicU64,
+    max_subscriptions_per_client: usize,
     rpc_duration: Histogram,
     daemon: Daemon,
     signal: Signal,
     banner: String,
-    addr: SocketAddr,
+    genesis_hash: BlockHash,
+    hosts: Value,
+}
+
+// Shared between the sync thread and request workers.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Rpc>();
+    assert_send_sync::<Update>();
+    const fn assert_send<T: Send>() {}
+    assert_send::<Client>();
+};
+
+impl subscriptions::Status for ScriptHashStatus {
+    fn statushash(&self) -> Option<crate::types::StatusHash> {
+        ScriptHashStatus::statushash(self)
+    }
+}
+
+/// `hosts` entry of `server.features`: every enabled listener's port, keyed by
+/// the public hostname (or else the TCP listen address' IP).
+fn features_hosts(config: &Config) -> Value {
+    let host = config
+        .public_hostname
+        .clone()
+        .unwrap_or_else(|| config.electrum_rpc_addr.ip().to_string());
+    let tcp_addr = (!config.disable_electrum_rpc).then_some(config.electrum_rpc_addr);
+    hosts_value(
+        host,
+        &[
+            ("tcp_port", tcp_addr),
+            ("ssl_port", config.electrum_ssl_addr),
+            ("ws_port", config.electrum_ws_addr),
+            ("wss_port", config.electrum_wss_addr),
+        ],
+    )
+}
+
+fn hosts_value(host: String, listeners: &[(&str, Option<SocketAddr>)]) -> Value {
+    let ports: serde_json::Map<String, Value> = listeners
+        .iter()
+        .filter_map(|(key, addr)| Some((key.to_string(), json!(addr.as_ref()?.port()))))
+        .collect();
+    json!({ host: ports })
 }
 
 impl Rpc {
-    /// Perform initial index sync (may take a while on first run).
+    /// Open the index and connect to bitcoind (index sync is done by [`Rpc::sync`]).
     pub fn new(config: &Config, metrics: Metrics) -> Result<Self> {
         let rpc_duration = metrics.histogram_vec(
             "rpc_duration",
@@ -176,73 +268,134 @@ impl Rpc {
             "method",
             metrics::default_duration_buckets(),
         );
+        let subscriptions_gauge = metrics.gauge(
+            "subscriptions",
+            "# of distinct subscribed scripthashes",
+            "type",
+        );
 
         let tracker = Tracker::new(config, metrics)?;
         let signal = Signal::new();
         let daemon = Daemon::connect(config, signal.exit_flag())?;
         Ok(Self {
             tracker,
+            hub: Hub::new(config.limits.max_subscriptions, subscriptions_gauge),
+            refresh_epoch: AtomicU64::new(0),
+            max_subscriptions_per_client: config.limits.max_subscriptions_per_client,
             rpc_duration,
             daemon,
             signal,
             banner: config.server_banner.clone(),
-            addr: config.electrum_rpc_addr,
+            genesis_hash: genesis_block(config.network).block_hash(),
+            hosts: features_hosts(config),
         })
     }
 
-    pub(crate) fn signal(&self) -> &Signal {
+    pub fn signal(&self) -> &Signal {
         &self.signal
     }
 
-    pub(crate) fn sync(&self) -> Result<crate::tracker::SyncResult> {
+    /// Index a batch of new blocks (or, once at the tip, update the mempool).
+    pub fn sync(&self) -> Result<SyncResult> {
         self.tracker.sync(&self.daemon, self.signal.exit_flag())
     }
 
-    pub fn update_client(&self, client: &mut Client) -> Result<Vec<String>> {
-        let index = self.tracker.index();
-        let headers = index.headers();
-        let mut notifications = client
-            .scripthashes
-            .par_iter_mut()
-            .filter_map(|(scripthash, status)| -> Option<Result<Value>> {
-                match self.tracker.update_scripthash_status(status) {
-                    Ok(true) => Some(Ok(notification(
-                        "blockchain.scripthash.subscribe",
-                        &[json!(scripthash), json!(status.statushash())],
-                    ))),
-                    Ok(false) => None, // statushash is the same
-                    Err(e) => Some(Err(e)),
-                }
+    /// Re-sync every subscribed scripthash once, after [`Rpc::sync`] reported a change.
+    /// Errors are logged and leave the affected status unchanged.
+    pub fn refresh_subscriptions(&self) -> Update {
+        // Must happen-before the snapshot below (see `subscribe_new`).
+        self.refresh_epoch.fetch_add(1, Ordering::SeqCst);
+        let snapshot = self.hub.live();
+        self.tracker.with_state(|index, mempool| {
+            let mut changed: HashSet<ScriptHash> = snapshot
+                .entries
+                .par_iter()
+                .filter_map(|(scripthash, status)| {
+                    let mut status = subscriptions::lock(status);
+                    let prev = status.statushash();
+                    match status.sync(index, mempool) {
+                        Ok(()) => (prev != status.statushash()).then_some(*scripthash),
+                        Err(e) => {
+                            warn!("failed to sync scripthash {}: {:#}", scripthash, e);
+                            None
+                        }
+                    }
+                })
+                .collect();
+            changed.extend(snapshot.fresh);
+            let tip = index.headers().tip().map(|header| header.hash());
+            Update { changed, tip }
+        })
+    }
+
+    /// Notifications owed to `client` after `update` (or, if `None`, after missed updates).
+    /// Each status change is notified at most once per client.
+    pub fn notifications(&self, client: &mut Client, update: Option<&Update>) -> Vec<String> {
+        let changed = update.map(|update| &update.changed);
+        let mut notifications: Vec<String> = client
+            .subscriptions
+            .pending(changed)
+            .into_iter()
+            .map(|(scripthash, statushash)| {
+                notification(
+                    "blockchain.scripthash.subscribe",
+                    &[json!(scripthash), json!(statushash)],
+                )
+                .to_string()
             })
-            .collect::<Result<Vec<Value>>>()
-            .context("failed to update status")?;
+            .collect();
 
         if let Some(old_tip) = client.tip {
-            let new_tip = headers.tip().unwrap();
-            if old_tip != new_tip.hash() {
-                client.tip = Some(new_tip.hash());
-                let height = headers.tip_height().unwrap();
-                let header = new_tip.header();
-                notifications.push(notification(
-                    "blockchain.headers.subscribe",
-                    &[json!({"hex": serialize_hex(&header), "height": height})],
-                ));
+            let unchanged = update.is_some_and(|update| update.tip == Some(old_tip));
+            if !unchanged {
+                if let Some((height, hash, header)) = self.query_tip() {
+                    if hash != old_tip {
+                        client.tip = Some(hash);
+                        notifications.push(
+                            notification(
+                                "blockchain.headers.subscribe",
+                                &[json!({"hex": serialize_hex(&header), "height": height})],
+                            )
+                            .to_string(),
+                        );
+                    }
+                }
             }
         }
-        Ok(notifications.into_iter().map(|v| v.to_string()).collect())
+        notifications
+    }
+
+    /// The index for queries: during initial sync, the sync thread holds the write
+    /// lock for long periods, so fail fast instead of waiting for it.
+    fn query_index(&self) -> Result<RwLockReadGuard<'_, IndexedChain>> {
+        if self.tracker.is_synced() {
+            return Ok(self.tracker.index());
+        }
+        self.tracker.try_index().ok_or_else(|| IndexBusy.into())
+    }
+
+    /// Height, hash and header of the chain tip (`None` if the index is busy or empty).
+    fn query_tip(&self) -> Option<(usize, BlockHash, Header)> {
+        let index = self.query_index().ok()?;
+        let headers = index.headers();
+        let tip = headers.tip()?;
+        Some((headers.tip_height()?, tip.hash(), *tip.header()))
     }
 
     fn headers_subscribe(&self, client: &mut Client) -> Result<Value> {
-        let index = self.tracker.index();
+        let index = self.query_index()?;
         let headers = index.headers();
-        let height = headers.tip_height().unwrap();
-        let header = headers.tip().unwrap();
-        client.tip = Some(header.hash());
-        Ok(json!({"hex": serialize_hex(header.header()), "height": height}))
+        let (height, tip) = headers
+            .tip_height()
+            .zip(headers.tip())
+            .context("no headers")?;
+        let header = tip.header();
+        client.tip = Some(tip.hash());
+        Ok(json!({"hex": serialize_hex(&header), "height": height}))
     }
 
     fn block_header(&self, (height,): (usize,)) -> Result<Value> {
-        let index = self.tracker.index();
+        let index = self.query_index()?;
         let header = match index.headers().iter_headers().nth(height) {
             None => bail!("no header at {}", height),
             Some(header) => header,
@@ -251,7 +404,7 @@ impl Rpc {
     }
 
     fn block_headers(&self, (start_height, count): (usize, usize)) -> Result<Value> {
-        let index = self.tracker.index();
+        let index = self.query_index()?;
         let headers = index.headers();
         let max_count = 2016usize;
         // return only the available block headers
@@ -282,22 +435,39 @@ impl Rpc {
         Ok(json!(self.daemon.get_relay_fee()?.to_btc())) // [BTC/kB]
     }
 
+    /// Run `f` on the status of `scripthash`: the client's own subscription, else a
+    /// status shared by other clients, else a freshly computed one.
+    fn with_status<T>(
+        &self,
+        client: &Client,
+        scripthash: ScriptHash,
+        method: &str,
+        f: impl FnOnce(&ScriptHashStatus) -> T,
+    ) -> Result<T> {
+        if let Some(status) = client.subscriptions.get(&scripthash) {
+            return Ok(f(&subscriptions::lock(status)));
+        }
+        info!(
+            "{} {} called for unsubscribed scripthash",
+            UNSUBSCRIBED_QUERY_MESSAGE, method
+        );
+        if let Some(status) = self.hub.get(&scripthash) {
+            return Ok(f(&subscriptions::lock(&status)));
+        }
+        Ok(f(&self.new_status(scripthash)?))
+    }
+
     fn scripthash_get_balance(
         &self,
         client: &Client,
         (scripthash,): &(ScriptHash,),
     ) -> Result<Value> {
-        let balance = match client.scripthashes.get(scripthash) {
-            Some(status) => self.tracker.get_balance(status),
-            None => {
-                info!(
-                    "{} blockchain.scripthash.get_balance called for unsubscribed scripthash",
-                    UNSUBSCRIBED_QUERY_MESSAGE
-                );
-                self.tracker.get_balance(&self.new_status(*scripthash)?)
-            }
-        };
-        Ok(json!(balance))
+        self.with_status(
+            client,
+            *scripthash,
+            "blockchain.scripthash.get_balance",
+            |status| json!(status.get_balance()),
+        )
     }
 
     fn scripthash_get_history(
@@ -305,17 +475,12 @@ impl Rpc {
         client: &Client,
         (scripthash,): &(ScriptHash,),
     ) -> Result<Value> {
-        let history_entries = match client.scripthashes.get(scripthash) {
-            Some(status) => json!(status.get_history()),
-            None => {
-                info!(
-                    "{} blockchain.scripthash.get_history called for unsubscribed scripthash",
-                    UNSUBSCRIBED_QUERY_MESSAGE
-                );
-                json!(self.new_status(*scripthash)?.get_history())
-            }
-        };
-        Ok(history_entries)
+        self.with_status(
+            client,
+            *scripthash,
+            "blockchain.scripthash.get_history",
+            |status| json!(status.get_history()),
+        )
     }
 
     fn scripthash_list_unspent(
@@ -323,17 +488,12 @@ impl Rpc {
         client: &Client,
         (scripthash,): &(ScriptHash,),
     ) -> Result<Value> {
-        let unspent_entries = match client.scripthashes.get(scripthash) {
-            Some(status) => self.tracker.get_unspent(status),
-            None => {
-                info!(
-                    "{} blockchain.scripthash.listunspent called for unsubscribed scripthash",
-                    UNSUBSCRIBED_QUERY_MESSAGE
-                );
-                self.tracker.get_unspent(&self.new_status(*scripthash)?)
-            }
-        };
-        Ok(json!(unspent_entries))
+        self.with_status(
+            client,
+            *scripthash,
+            "blockchain.scripthash.listunspent",
+            |status| json!(status.get_unspent()),
+        )
     }
 
     fn scripthash_subscribe(
@@ -342,8 +502,8 @@ impl Rpc {
         (scripthash,): &(ScriptHash,),
     ) -> Result<Value> {
         self.scripthashes_subscribe(client, &[*scripthash])
-            .next()
-            .unwrap()
+            .pop()
+            .context("missing subscription result")?
     }
 
     fn scripthash_unsubscribe(
@@ -351,44 +511,112 @@ impl Rpc {
         client: &mut Client,
         (scripthash,): &(ScriptHash,),
     ) -> Result<Value> {
-        let removed = client.scripthashes.remove(scripthash).is_some();
+        let removed = match client.subscriptions.remove(scripthash) {
+            Some(status) => {
+                self.hub.release(*scripthash, status);
+                true
+            }
+            None => false,
+        };
         Ok(json!(removed))
     }
 
-    fn scripthashes_subscribe<'a>(
+    /// Subscribe `client` to `scripthashes`, returning one result per scripthash (in order).
+    fn scripthashes_subscribe(
         &self,
-        client: &'a mut Client,
-        scripthashes: &'a [ScriptHash],
-    ) -> impl Iterator<Item = Result<Value>> + 'a {
-        let new_scripthashes: Vec<ScriptHash> = scripthashes
+        client: &mut Client,
+        scripthashes: &[ScriptHash],
+    ) -> Vec<Result<Value>> {
+        // New distinct scripthashes, up to the per-client limit (the rest are refused below).
+        let room = self
+            .max_subscriptions_per_client
+            .saturating_sub(client.subscriptions.len());
+        let mut new_scripthashes = HashSet::new();
+        for scripthash in scripthashes {
+            if new_scripthashes.len() == room {
+                break;
+            }
+            if !client.subscriptions.contains(scripthash) {
+                new_scripthashes.insert(*scripthash);
+            }
+        }
+        let mut results = self.subscribe_new(new_scripthashes);
+
+        scripthashes
             .iter()
-            .copied()
-            .filter(|scripthash| !client.scripthashes.contains_key(scripthash))
-            .collect();
-
-        let mut results: HashMap<ScriptHash, Result<ScriptHashStatus>> = new_scripthashes
-            .into_par_iter()
-            .map(|scripthash| (scripthash, self.new_status(scripthash)))
-            .collect();
-
-        scripthashes.iter().map(move |scripthash| {
-            let statushash = match client.scripthashes.entry(*scripthash) {
-                Entry::Occupied(e) => e.get().statushash(),
-                Entry::Vacant(e) => {
-                    let status = results
-                        .remove(scripthash)
-                        .expect("missing scripthash status")?; // return an error for failed subscriptions
-                    e.insert(status).statushash()
+            .map(|scripthash| {
+                if let Some(statushash) = client.subscriptions.resubscribe(scripthash) {
+                    return Ok(json!(statushash));
                 }
-            };
-            Ok(json!(statushash))
-        })
+                match results.remove(scripthash) {
+                    Some(Ok(status)) => {
+                        Ok(json!(client.subscriptions.subscribe(*scripthash, status)))
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Err(LimitError::PerClient {
+                        limit: self.max_subscriptions_per_client,
+                    }
+                    .into()),
+                }
+            })
+            .collect()
+    }
+
+    /// Get or create the shared statuses of `scripthashes`.
+    fn subscribe_new(
+        &self,
+        scripthashes: HashSet<ScriptHash>,
+    ) -> HashMap<ScriptHash, Result<Shared<ScriptHashStatus>>> {
+        let epoch = self.refresh_epoch.load(Ordering::SeqCst);
+        let mut results = HashMap::with_capacity(scripthashes.len());
+        let mut missing = Vec::new();
+        for scripthash in scripthashes {
+            match self.hub.get(&scripthash) {
+                Some(status) => {
+                    results.insert(scripthash, Ok(status));
+                }
+                None => missing.push(scripthash),
+            }
+        }
+        if missing.is_empty() {
+            return results;
+        }
+        // Computed without holding the hub lock: if another client inserts the same
+        // scripthash meanwhile, `Hub::insert` returns its status instead.
+        let computed: Vec<(ScriptHash, Result<ScriptHashStatus>)> =
+            self.tracker.with_state(|index, mempool| {
+                missing
+                    .into_par_iter()
+                    .map(|scripthash| (scripthash, compute_status(scripthash, index, mempool)))
+                    .collect()
+            });
+        let mut inserted = Vec::new();
+        for (scripthash, status) in computed {
+            let result = status.and_then(|status| Ok(self.hub.insert(scripthash, status)?));
+            if let Ok(status) = &result {
+                inserted.push((scripthash, Arc::clone(status)));
+            }
+            results.insert(scripthash, result);
+        }
+        // A refresh that started after `epoch` was read may have taken its snapshot
+        // before the insertions above, while these statuses were computed from an
+        // older index/mempool: bring them up to date before replying. (Other clients
+        // that read them meanwhile are covered by `Snapshot::fresh` on the next refresh.)
+        if self.refresh_epoch.load(Ordering::SeqCst) != epoch {
+            self.tracker.with_state(|index, mempool| {
+                inserted.par_iter().for_each(|(scripthash, status)| {
+                    if let Err(e) = subscriptions::lock(status).sync(index, mempool) {
+                        warn!("failed to sync scripthash {}: {:#}", scripthash, e);
+                    }
+                })
+            });
+        }
+        results
     }
 
     fn new_status(&self, scripthash: ScriptHash) -> Result<ScriptHashStatus> {
-        let mut status = ScriptHashStatus::new(scripthash);
-        self.tracker.update_scripthash_status(&mut status)?;
-        Ok(status)
+        self.tracker
+            .with_state(|index, mempool| compute_status(scripthash, index, mempool))
     }
 
     fn transaction_broadcast(&self, (tx_hex,): &(String,)) -> Result<Value> {
@@ -505,12 +733,8 @@ impl Rpc {
 
     fn features(&self) -> Result<Value> {
         Ok(json!({
-            "genesis_hash": self.tracker.index().headers().genesis().unwrap().hash(),
-            "hosts": {
-                self.addr.ip().to_string(): {
-                    "tcp_port": self.addr.port()
-                }
-            },
+            "genesis_hash": self.genesis_hash,
+            "hosts": self.hosts,
             "protocol_max": PROTOCOL_VERSION,
             "protocol_min": PROTOCOL_VERSION,
             "pruning": null,
@@ -556,6 +780,9 @@ impl Rpc {
         client: &mut Client,
         calls: &[Result<Call, Value>],
     ) -> Option<Vec<Value>> {
+        if !self.tracker.is_synced() {
+            return None; // refused call by call (see `single_call`)
+        }
         // exit if any call failed to parse
         let valid_calls = calls
             .iter()
@@ -575,6 +802,7 @@ impl Rpc {
             self.rpc_duration
                 .observe_duration("blockchain.scripthash.subscribe:multi", || {
                     self.scripthashes_subscribe(client, &scripthashes)
+                        .into_iter()
                         .zip(valid_calls)
                         .map(|(result, call)| call.response(result))
                         .collect::<Vec<Value>>()
@@ -590,11 +818,17 @@ impl Rpc {
         self.rpc_duration.observe_duration(&call.method, || {
             if !self.tracker.is_synced() {
                 // Allow only a few RPC (for sync status notification) not requiring index DB being compacted.
+                // Header queries fail with `UnavailableIndex` while the index is being written.
                 match &call.params {
                     Params::BlockHeader(_)
                     | Params::BlockHeaders(_)
                     | Params::HeadersSubscribe
-                    | Params::Version(_) => (),
+                    | Params::Version(_)
+                    | Params::Ping
+                    | Params::Banner
+                    | Params::Donation
+                    | Params::Features
+                    | Params::PeersSubscribe => (),
                     _ => return error_msg(&call.id, RpcError::UnavailableIndex),
                 };
             }
@@ -714,6 +948,13 @@ impl Call {
         match result {
             Ok(value) => result_msg(&self.id, value),
             Err(err) => {
+                if let Some(limit) = err.downcast_ref::<LimitError>() {
+                    debug!("RPC {} refused: {}", self.method, limit);
+                    return error_msg(&self.id, RpcError::Limit(*limit));
+                }
+                if err.downcast_ref::<IndexBusy>().is_some() {
+                    return error_msg(&self.id, RpcError::UnavailableIndex);
+                }
                 warn!("RPC {} failed: {:#}", self.method, err);
                 match err
                     .downcast_ref::<jsonrpc::Error>()
@@ -824,6 +1065,16 @@ fn check_between(version_str: &str, min_str: &str, max_str: &str) -> Result<()> 
     Ok(())
 }
 
+fn compute_status(
+    scripthash: ScriptHash,
+    index: &IndexedChain,
+    mempool: &Mempool,
+) -> Result<ScriptHashStatus> {
+    let mut status = ScriptHashStatus::new(scripthash);
+    status.sync(index, mempool)?;
+    Ok(status)
+}
+
 fn tx_from_hex(tx_hex: &str) -> Result<Transaction> {
     let tx_bytes = Vec::from_hex(tx_hex).context("non-hex transaction")?;
     let tx = deserialize(&tx_bytes).context("invalid transaction")?;
@@ -903,5 +1154,49 @@ mod tests {
         assert!(parse_requests(r#"{"id":1,"method":"name","params":[]}"#).is_ok());
         assert!(parse_requests(r#"{"id":1,"method":"name","params":[],"unrelated":42}"#).is_ok());
         assert!(parse_requests(r#" { "id" : 1 , "method" : "name" , "params" : [ ] } "#).is_ok());
+    }
+    #[test]
+    fn test_features_hosts() {
+        let addr = |s: &str| Some(s.parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            hosts_value(
+                "electrum.example.com".into(),
+                &[
+                    ("tcp_port", addr("0.0.0.0:50001")),
+                    ("ssl_port", addr("0.0.0.0:50002")),
+                    ("ws_port", None),
+                    ("wss_port", addr("[::]:50004")),
+                ]
+            ),
+            json!({"electrum.example.com": {"tcp_port": 50001, "ssl_port": 50002, "wss_port": 50004}})
+        );
+        assert_eq!(
+            hosts_value(
+                "127.0.0.1".into(),
+                &[("tcp_port", None), ("ssl_port", None)]
+            ),
+            json!({"127.0.0.1": {}})
+        );
+    }
+
+    #[test]
+    fn test_error_responses() {
+        let call = Call {
+            id: json!(7),
+            method: "blockchain.scripthash.subscribe".into(),
+            params: Params::Ping,
+        };
+        let response = call.response(Err(LimitError::PerClient { limit: 3 }.into()));
+        assert_eq!(response["id"], json!(7));
+        assert_eq!(response["error"]["code"], json!(-101));
+        let response = call.response(Err(LimitError::Global { limit: 3 }.into()));
+        assert_eq!(response["error"]["code"], json!(-102));
+        let response = call.response(Err(IndexBusy.into()));
+        assert_eq!(
+            response["error"],
+            json!({"code": -32603, "message": "unavailable index"})
+        );
+        let response = call.response(Err(anyhow!("oops")));
+        assert_eq!(response["error"], json!({"code": 1, "message": "oops"}));
     }
 }

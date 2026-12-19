@@ -11,7 +11,7 @@ use std::{
 
 use crate::{
     config::Config,
-    electrum::{Client, Rpc},
+    electrum::{Client, Rpc, Update},
     metrics::{self, Metrics},
     signals::ExitError,
     thread::spawn,
@@ -122,9 +122,10 @@ fn serve() -> Result<()> {
 }
 
 fn notify_peers(rpc: &Rpc, peers: HashMap<usize, Peer>) -> HashMap<usize, Peer> {
+    let update = rpc.refresh_subscriptions();
     peers
         .into_par_iter()
-        .filter_map(|(_, mut peer)| match notify_peer(rpc, &mut peer) {
+        .filter_map(|(_, mut peer)| match notify_peer(rpc, &mut peer, &update) {
             Ok(()) => Some((peer.id, peer)),
             Err(e) => {
                 error!("failed to notify peer {}: {}", peer.id, e);
@@ -135,10 +136,8 @@ fn notify_peers(rpc: &Rpc, peers: HashMap<usize, Peer>) -> HashMap<usize, Peer> 
         .collect()
 }
 
-fn notify_peer(rpc: &Rpc, peer: &mut Peer) -> Result<()> {
-    let notifications = rpc
-        .update_client(&mut peer.client)
-        .context("failed to generate notifications")?;
+fn notify_peer(rpc: &Rpc, peer: &mut Peer, update: &Update) -> Result<()> {
+    let notifications = rpc.notifications(&mut peer.client, Some(update));
     peer.send(notifications)
         .context("failed to send notifications")
 }
