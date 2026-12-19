@@ -207,10 +207,3 @@ pub(crate) fn default_duration_buckets() -> Vec<f64> {
         1e-1, 2e-1, 5e-1, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0,
     ]
 }
-
-pub(crate) fn default_size_buckets() -> Vec<f64> {
-    vec![
-        1.0, 2.0, 5.0, 1e1, 2e1, 5e1, 1e2, 2e2, 5e2, 1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 5e5,
-        1e6, 2e6, 5e6, 1e7,
-    ]
-}
