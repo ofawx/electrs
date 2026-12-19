@@ -5,20 +5,15 @@ use bindex::IndexedChain;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    RwLock, RwLockReadGuard,
+    RwLock, RwLockReadGuard, TryLockError,
 };
 
 use crate::{
-    config::Config,
-    daemon::Daemon,
-    mempool::Mempool,
-    metrics::Metrics,
-    signals::ExitFlag,
-    status::{Balance, ScriptHashStatus, UnspentEntry},
+    config::Config, daemon::Daemon, mempool::Mempool, metrics::Metrics, signals::ExitFlag,
 };
 
 /// Outcome of one [`Tracker::sync`] pass.
-pub(crate) struct SyncResult {
+pub struct SyncResult {
     /// No more blocks left to index (the index is at bitcoind's tip).
     pub done: bool,
     /// The chain tip or the mempool may have changed, so subscriptions should be re-checked.
@@ -28,7 +23,8 @@ pub(crate) struct SyncResult {
 /// Index and mempool, shared by the sync thread (the only writer) and every
 /// request worker (readers).
 ///
-/// Lock order is always `index` before `mempool`. The writer takes one lock at a
+/// Lock order is always `index` before `mempool` (and both before any scripthash
+/// status entry and the subscription hub, see `crate::subscriptions`). The writer takes one lock at a
 /// time and holds it only while applying changes: slow work (fetching blocks or
 /// mempool transactions from bitcoind) is done before taking the write lock
 /// wherever the underlying API allows it.
@@ -56,6 +52,22 @@ impl Tracker {
         self.index.read().expect("index lock poisoned")
     }
 
+    /// The index, unless the sync thread is currently writing to it.
+    pub(crate) fn try_index(&self) -> Option<RwLockReadGuard<'_, IndexedChain>> {
+        match self.index.try_read() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(_)) => panic!("index lock poisoned"),
+        }
+    }
+
+    /// Run `f` on a consistent view of the index and the mempool.
+    pub(crate) fn with_state<T>(&self, f: impl FnOnce(&IndexedChain, &Mempool) -> T) -> T {
+        let index = self.index();
+        let mempool = self.mempool();
+        f(&index, &mempool)
+    }
+
     pub(crate) fn mempool(&self) -> RwLockReadGuard<'_, Mempool> {
         self.mempool.read().expect("mempool lock poisoned")
     }
@@ -63,10 +75,6 @@ impl Tracker {
     /// Whether the initial index sync has completed.
     pub(crate) fn is_synced(&self) -> bool {
         self.synced.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn get_unspent(&self, status: &ScriptHashStatus) -> Vec<UnspentEntry> {
-        status.get_unspent()
     }
 
     pub(crate) fn sync(&self, daemon: &Daemon, exit_flag: &ExitFlag) -> Result<SyncResult> {
@@ -97,20 +105,6 @@ impl Tracker {
             }
         }
         Ok(SyncResult { done, changed })
-    }
-
-    /// Bring `status` up to date with the current index and mempool.
-    /// Returns whether its status hash changed.
-    pub(crate) fn update_scripthash_status(&self, status: &mut ScriptHashStatus) -> Result<bool> {
-        let prev_statushash = status.statushash();
-        let index = self.index();
-        let mempool = self.mempool();
-        status.sync(&index, &mempool)?;
-        Ok(prev_statushash != status.statushash())
-    }
-
-    pub(crate) fn get_balance(&self, status: &ScriptHashStatus) -> Balance {
-        status.get_balance()
     }
 
     pub(crate) fn lookup_transaction(&self, txid: Txid) -> Result<Option<(BlockHash, Box<[u8]>)>> {
