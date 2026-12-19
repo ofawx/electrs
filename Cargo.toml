@@ -55,4 +55,5 @@ configure_me_codegen = { version = "0.4.8", default-features = false }
 [dev-dependencies]
 bitcoin-test-data = "0.2.0"
 hex_lit = "0.1.1"
+rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "pem", "ring"] }
 tempfile = "3.25"
