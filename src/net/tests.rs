@@ -66,6 +66,7 @@ fn limits() -> Limits {
         client_idle_timeout: Duration::from_secs(60),
         client_write_timeout: Duration::from_secs(10),
         client_send_queue: 100,
+        client_send_queue_bytes: 1 << 20,
         rpc_threads: 4,
         rpc_cost_rate: 0.0,
         rpc_cost_burst: 0.0,
@@ -411,6 +412,44 @@ fn slow_client_notifications_disconnect() {
     }
     server.wait_clients(0);
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn send_queue_is_bounded_in_bytes() {
+    // Plenty of message slots, but a small byte budget: a client stuck on one
+    // huge response cannot have more queued for it, so notifications disconnect it.
+    let mut limits = limits();
+    limits.client_send_queue = 1000;
+    limits.client_send_queue_bytes = 64 * 1024;
+    limits.client_write_timeout = Duration::from_secs(30);
+    let server = TestServer::start(&[Transport::Tcp], limits);
+    let mut a = std::net::TcpStream::connect(server.addr(Transport::Tcp)).unwrap();
+    a.write_all(b"big 20000000\n").unwrap(); // larger than the budget: sent alone, blocks the writer
+    server.wait_clients(1);
+    std::thread::sleep(Duration::from_millis(500));
+    let start = Instant::now();
+    for i in 0..3 {
+        server.server.publish(i);
+    }
+    server.wait_clients(0);
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn response_larger_than_byte_budget_is_delivered() {
+    let mut limits = limits();
+    limits.client_send_queue_bytes = 1000;
+    let server = TestServer::start(&[Transport::Tcp, Transport::Ws], limits);
+    let rt = rt();
+    rt.block_on(async {
+        for t in [Transport::Tcp, Transport::Ws] {
+            let mut c = server.connect(t).await;
+            for _ in 0..3 {
+                assert_eq!(c.call("big 200000").await.len(), 200000);
+            }
+            assert_eq!(c.call("echo ok").await, "ok");
+        }
+    });
 }
 
 #[test]

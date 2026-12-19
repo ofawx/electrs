@@ -220,6 +220,12 @@ doc = "Maximum responses and notifications queued for one client; a client that 
 default = "1024"
 
 [[param]]
+name = "client_send_queue_bytes"
+type = "usize"
+doc = "Maximum bytes of responses and notifications queued for one client (a single larger response is still sent on its own); a client that falls further behind is disconnected"
+default = "8388608"
+
+[[param]]
 name = "rpc_threads"
 type = "usize"
 doc = "Worker threads executing Electrum requests (0 = 4 x CPU cores; requests mostly wait on the index and bitcoind)"
