@@ -136,3 +136,103 @@ default = "concat!(\"Welcome to electrs \", env!(\"CARGO_PKG_VERSION\"), \" (Ele
 name = "log_filters"
 type = "String"
 doc = "Logging filters, overriding `RUST_LOG` environment variable (see https://docs.rs/env_logger/ for details)"
+
+# ---- Public serving: transports ----
+
+[[param]]
+name = "electrum_ssl_addr"
+type = "crate::config::ResolvAddr"
+doc = "Serve Electrum over TLS on this 'addr:port' (e.g. '0.0.0.0:50002'). Requires tls_cert_file and tls_key_file."
+
+[[param]]
+name = "electrum_ws_addr"
+type = "crate::config::ResolvAddr"
+doc = "Serve Electrum over WebSocket (plaintext) on this 'addr:port' (e.g. '0.0.0.0:50003')."
+
+[[param]]
+name = "electrum_wss_addr"
+type = "crate::config::ResolvAddr"
+doc = "Serve Electrum over WebSocket-over-TLS on this 'addr:port' (e.g. '0.0.0.0:50004'). Requires tls_cert_file and tls_key_file."
+
+[[param]]
+name = "tls_cert_file"
+type = "std::path::PathBuf"
+doc = "PEM file holding the TLS certificate chain (leaf first). Reloaded automatically when the file changes."
+
+[[param]]
+name = "tls_key_file"
+type = "std::path::PathBuf"
+doc = "PEM file holding the TLS private key (PKCS#8, PKCS#1 or SEC1)."
+
+[[param]]
+name = "public_hostname"
+type = "String"
+doc = "Public hostname advertised in server.features (default: the TCP listen address' IP)"
+
+# ---- Public serving: limits ----
+
+[[param]]
+name = "max_clients"
+type = "usize"
+doc = "Maximum number of simultaneous client connections, all transports combined"
+default = "10000"
+
+[[param]]
+name = "max_clients_per_ip"
+type = "usize"
+doc = "Maximum simultaneous connections from one IP address (0 = unlimited). Set to 0 if all clients reach electrs through a local proxy."
+default = "12"
+
+[[param]]
+name = "max_request_bytes"
+type = "usize"
+doc = "Maximum size of a single request line or WebSocket message; larger requests disconnect the client"
+default = "4194304"
+
+[[param]]
+name = "max_subscriptions_per_client"
+type = "usize"
+doc = "Maximum scripthash subscriptions held by one connection"
+default = "100000"
+
+[[param]]
+name = "max_subscriptions"
+type = "usize"
+doc = "Maximum distinct scripthashes subscribed across all clients"
+default = "10000000"
+
+[[param]]
+name = "client_idle_timeout_secs"
+type = "u64"
+doc = "Disconnect clients that send nothing for this many seconds"
+default = "600"
+
+[[param]]
+name = "client_write_timeout_secs"
+type = "u64"
+doc = "Disconnect clients that do not accept a message within this many seconds"
+default = "30"
+
+[[param]]
+name = "client_send_queue"
+type = "usize"
+doc = "Maximum responses and notifications queued for one client; a client that falls further behind is disconnected"
+default = "1024"
+
+[[param]]
+name = "rpc_threads"
+type = "usize"
+doc = "Worker threads executing Electrum requests (0 = 4 x CPU cores; requests mostly wait on the index and bitcoind)"
+default = "0"
+
+[[param]]
+name = "rpc_cost_rate"
+type = "f64"
+doc = "Sustained worker time one IP address may use, in seconds per second (0 = unlimited). Over-budget clients are slowed down, not disconnected."
+default = "1.0"
+
+[[param]]
+name = "rpc_cost_burst"
+type = "f64"
+doc = "Worker time, in seconds, one IP address may use in a burst before rpc_cost_rate applies"
+default = "30.0"

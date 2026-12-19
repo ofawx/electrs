@@ -44,6 +44,12 @@ pub(crate) struct MempoolSyncUpdate {
 }
 
 impl MempoolSyncUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.new_entries.is_empty() && self.removed_entries.is_empty()
+    }
+}
+
+impl MempoolSyncUpdate {
     /// Poll the bitcoin node and compute a [`MempoolSyncUpdate`] based on the given set of
     /// `old_txids` which are already cached.
     pub fn poll(
@@ -210,32 +216,31 @@ impl Mempool {
         }
     }
 
-    pub fn sync(&mut self, daemon: &Daemon, exit_flag: &ExitFlag) {
+    /// Poll bitcoind for mempool changes. Only reads `self`, so it can run while
+    /// queries hold the mempool for reading; apply the result with
+    /// [`Mempool::apply_sync_update`].
+    pub fn poll_update(&self, daemon: &Daemon, exit_flag: &ExitFlag) -> Option<MempoolSyncUpdate> {
         let loaded = match daemon.get_mempool_info() {
             Ok(info) => info.loaded.unwrap_or(true),
             Err(e) => {
                 warn!("mempool sync failed: {}", e);
-                return;
+                return None;
             }
         };
         if !loaded {
             warn!("mempool not loaded");
-            return;
+            return None;
         }
 
         let old_txids = HashSet::<Txid>::from_iter(self.entries.keys().copied());
 
-        let poll_result = MempoolSyncUpdate::poll(daemon, old_txids, exit_flag);
-
-        let sync_update = match poll_result {
-            Ok(sync_update) => sync_update,
+        match MempoolSyncUpdate::poll(daemon, old_txids, exit_flag) {
+            Ok(sync_update) => Some(sync_update),
             Err(e) => {
                 warn!("mempool sync failed: {}", e);
-                return;
+                None
             }
-        };
-
-        self.apply_sync_update(sync_update);
+        }
     }
 
     /// Add a transaction entry to the mempool and update the fee histogram.

@@ -194,12 +194,13 @@ impl Rpc {
         &self.signal
     }
 
-    pub fn sync(&mut self) -> Result<bool> {
+    pub(crate) fn sync(&self) -> Result<crate::tracker::SyncResult> {
         self.tracker.sync(&self.daemon, self.signal.exit_flag())
     }
 
     pub fn update_client(&self, client: &mut Client) -> Result<Vec<String>> {
-        let headers = self.tracker.headers();
+        let index = self.tracker.index();
+        let headers = index.headers();
         let mut notifications = client
             .scripthashes
             .par_iter_mut()
@@ -232,7 +233,8 @@ impl Rpc {
     }
 
     fn headers_subscribe(&self, client: &mut Client) -> Result<Value> {
-        let headers = self.tracker.headers();
+        let index = self.tracker.index();
+        let headers = index.headers();
         let height = headers.tip_height().unwrap();
         let header = headers.tip().unwrap();
         client.tip = Some(header.hash());
@@ -240,7 +242,8 @@ impl Rpc {
     }
 
     fn block_header(&self, (height,): (usize,)) -> Result<Value> {
-        let header = match self.tracker.headers().iter_headers().nth(height) {
+        let index = self.tracker.index();
+        let header = match index.headers().iter_headers().nth(height) {
             None => bail!("no header at {}", height),
             Some(header) => header,
         };
@@ -248,7 +251,8 @@ impl Rpc {
     }
 
     fn block_headers(&self, (start_height, count): (usize, usize)) -> Result<Value> {
-        let headers = self.tracker.headers();
+        let index = self.tracker.index();
+        let headers = index.headers();
         let max_count = 2016usize;
         // return only the available block headers
         let end_height = std::cmp::min(
@@ -444,7 +448,7 @@ impl Rpc {
     }
 
     fn transaction_get_merkle(&self, (txid, height): &(Txid, usize)) -> Result<Value> {
-        let blockhash = match self.tracker.headers().iter_headers().nth(*height) {
+        let blockhash = match self.tracker.index().headers().iter_headers().nth(*height) {
             None => bail!("missing block at {}", height),
             Some(header) => header.hash(),
         };
@@ -464,7 +468,7 @@ impl Rpc {
 
     fn transaction_from_pos(&self, args: &TxFromPosArgs) -> Result<Value> {
         let (height, tx_pos, merkle) = args.into();
-        let blockhash = match self.tracker.headers().iter_headers().nth(height) {
+        let blockhash = match self.tracker.index().headers().iter_headers().nth(height) {
             None => bail!("missing block at {}", height),
             Some(header) => header.hash(),
         };
@@ -483,7 +487,7 @@ impl Rpc {
     }
 
     fn get_fee_histogram(&self) -> Result<Value> {
-        Ok(json!(self.tracker.fees_histogram()))
+        Ok(json!(self.tracker.mempool().fees_histogram()))
     }
 
     fn server_id(&self) -> String {
@@ -501,7 +505,7 @@ impl Rpc {
 
     fn features(&self) -> Result<Value> {
         Ok(json!({
-            "genesis_hash": self.tracker.headers().genesis().unwrap().hash(),
+            "genesis_hash": self.tracker.index().headers().genesis().unwrap().hash(),
             "hosts": {
                 self.addr.ip().to_string(): {
                     "tcp_port": self.addr.port()
@@ -584,7 +588,7 @@ impl Rpc {
             Err(response) => return response, // params parsing may fail - the response contains request id
         };
         self.rpc_duration.observe_duration(&call.method, || {
-            if self.tracker.status().is_err() {
+            if !self.tracker.is_synced() {
                 // Allow only a few RPC (for sync status notification) not requiring index DB being compacted.
                 match &call.params {
                     Params::BlockHeader(_)

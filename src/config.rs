@@ -143,6 +143,29 @@ pub struct Config {
     pub skip_block_download_wait: bool,
     pub disable_electrum_rpc: bool,
     pub server_banner: String,
+    pub electrum_ssl_addr: Option<SocketAddr>,
+    pub electrum_ws_addr: Option<SocketAddr>,
+    pub electrum_wss_addr: Option<SocketAddr>,
+    pub tls_cert_file: Option<PathBuf>,
+    pub tls_key_file: Option<PathBuf>,
+    pub public_hostname: Option<String>,
+    pub limits: Limits,
+}
+
+/// Resource limits protecting a public server from (ab)users.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub max_clients: usize,
+    pub max_clients_per_ip: usize,
+    pub max_request_bytes: usize,
+    pub max_subscriptions_per_client: usize,
+    pub max_subscriptions: usize,
+    pub client_idle_timeout: Duration,
+    pub client_write_timeout: Duration,
+    pub client_send_queue: usize,
+    pub rpc_threads: usize,
+    pub rpc_cost_rate: f64,
+    pub rpc_cost_burst: f64,
 }
 
 pub struct SensitiveAuth(pub Auth);
@@ -297,6 +320,37 @@ impl Config {
             std::process::exit(1);
         }
 
+        let resolve = |addr: Option<ResolvAddr>| addr.map(ResolvAddr::resolve_or_exit);
+        let electrum_ssl_addr = resolve(config.electrum_ssl_addr);
+        let electrum_ws_addr = resolve(config.electrum_ws_addr);
+        let electrum_wss_addr = resolve(config.electrum_wss_addr);
+        let needs_tls = electrum_ssl_addr.is_some() || electrum_wss_addr.is_some();
+        if needs_tls && (config.tls_cert_file.is_none() || config.tls_key_file.is_none()) {
+            eprintln!("Error: electrum_ssl_addr and electrum_wss_addr require both tls_cert_file and tls_key_file");
+            std::process::exit(1);
+        }
+        if config.rpc_cost_rate < 0.0 || config.rpc_cost_burst < 0.0 {
+            eprintln!("Error: rpc_cost_rate and rpc_cost_burst must not be negative");
+            std::process::exit(1);
+        }
+        let rpc_threads = match config.rpc_threads {
+            0 => 4 * std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        };
+        let limits = Limits {
+            max_clients: config.max_clients,
+            max_clients_per_ip: config.max_clients_per_ip,
+            max_request_bytes: config.max_request_bytes,
+            max_subscriptions_per_client: config.max_subscriptions_per_client,
+            max_subscriptions: config.max_subscriptions,
+            client_idle_timeout: Duration::from_secs(config.client_idle_timeout_secs),
+            client_write_timeout: Duration::from_secs(config.client_write_timeout_secs),
+            client_send_queue: config.client_send_queue.max(1),
+            rpc_threads,
+            rpc_cost_rate: config.rpc_cost_rate,
+            rpc_cost_burst: config.rpc_cost_burst,
+        };
+
         if config.version {
             println!("v{}", ELECTRS_VERSION);
             std::process::exit(0);
@@ -321,6 +375,13 @@ impl Config {
             skip_block_download_wait: config.skip_block_download_wait,
             disable_electrum_rpc: config.disable_electrum_rpc,
             server_banner: config.server_banner,
+            electrum_ssl_addr,
+            electrum_ws_addr,
+            electrum_wss_addr,
+            tls_cert_file: config.tls_cert_file,
+            tls_key_file: config.tls_key_file,
+            public_hostname: config.public_hostname,
+            limits,
         };
         eprintln!(
             "Starting electrs {} on {} {} with {:?}",
