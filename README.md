@@ -16,6 +16,10 @@ allowing the user to keep real-time track of balances and transaction history us
 Since it runs on the user's own machine, there is no need for the wallet to communicate with external Electrum servers,
 thus preserving the privacy of the user's addresses and balances.
 
+> **This fork** adds what a public server needs: TLS and WebSocket listeners, parallel
+> request handling, and per-client limits, while staying compatible with upstream's index
+> and configuration. See [doc/public-server.md](doc/public-server.md).
+
 [BTC Prague 2024 dev/hack/day](https://btcprague.com/dev-hack-day/) slides are here: https://bit.ly/electrs
 
 

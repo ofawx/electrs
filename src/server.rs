@@ -111,11 +111,11 @@ fn sync_loop(
     loop {
         // Initial sync and compaction may take a few hours; serve in between batches.
         loop {
-            let result =
-                duration.observe_duration("sync", || rpc.sync().context("sync failed"))?;
+            let result = duration.observe_duration("sync", || rpc.sync().context("sync failed"))?;
             if result.changed {
                 if let Some(server) = server {
-                    let update = duration.observe_duration("refresh", || rpc.refresh_subscriptions());
+                    let update =
+                        duration.observe_duration("refresh", || rpc.refresh_subscriptions());
                     server.publish(update);
                 }
             }
